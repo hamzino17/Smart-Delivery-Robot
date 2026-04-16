@@ -1,24 +1,50 @@
 """
 evaluation.py
+=============
 
-Evaluation module for the Smart Delivery Robot.
+This module runs a rigorous statistical evaluation comparing the two routing
+strategies implemented in routing.py:
 
-Runs a series of trials comparing:
-  - Baseline routing (straight-line nearest-neighbour)
-  - AI routing (A* with traffic-aware travel time)
+  - BASELINE: Nearest-neighbour ordering by straight-line (Euclidean) distance.
+  - AI (A*):  Nearest-neighbour ordering by real road travel time with traffic.
 
-Outputs a summary table of results including:
-  - Average total travel time
-  - Time saved by AI vs baseline
-  - Percentage improvement
-  - Number of trials where AI was faster
+Why run multiple trials?
+------------------------
+A single comparison between the two strategies would not be a fair test. The
+performance of both methods depends on the traffic level: with very light
+traffic, road travel times closely mirror geometric distances, so the two
+strategies often produce identical results. With heavier congestion on slower
+roads, A* has more opportunity to outperform the baseline by routing around
+bottlenecks. By running 100 trials with randomly sampled traffic levels, we get
+a statistical picture of how the two methods compare across a realistic range of
+conditions.
 
-This module addresses the project objective of measuring and comparing
-route efficiency between the two approaches.
+What this module measures
+--------------------------
+For each trial:
+    1. Draw a random traffic level between 1.0 (free flow) and 2.5 (heavy).
+    2. Both strategies compute a delivery tour for the same set of stops.
+    3. The actual total travel time for each tour is computed using A* for each
+       leg — this ensures a fair comparison because we measure the REAL cost of
+       the tour, not just what the routing strategy estimated.
+    4. Record both costs and note whether the AI method was faster.
+
+After all trials:
+    - Average, minimum, maximum, and standard deviation of total time are reported.
+    - Average time saved by AI vs. baseline is shown in minutes and as a percentage.
+    - A single concrete example run (traffic = 1.8) is printed to illustrate
+      exactly what tours each method produces and how much time AI saves.
+
+The evaluation city
+--------------------
+A larger 12-node grid graph is used here (rather than the 5-node demo city from
+main.py) to make the routing decision more meaningful. With only 5 nodes and 3
+deliveries, there are only a few possible orderings and the two strategies often
+agree. The 12-node grid gives the strategies more room to diverge.
 """
 
 import random
-import statistics  # Python's built-in module for mean, stdev, etc.
+import statistics    # Python's built-in module for descriptive statistics (mean, stdev, etc.)
 
 from graph import Graph
 from routing import route_multistop_baseline, route_multistop_ai
@@ -26,7 +52,7 @@ from algorithms import a_star
 
 
 # ---------------------------------------------------------------------------
-# Helper: cost of a full tour
+# Helper: compute the actual total cost of a tour
 # ---------------------------------------------------------------------------
 
 def compute_tour_cost(
@@ -35,27 +61,53 @@ def compute_tour_cost(
     edge_cost_fn
 ) -> float:
     """
-    Computes the total cost (travel time in minutes) for a given tour.
+    Calculates the true total cost (travel time in minutes) of a complete
+    delivery tour by running A* for each consecutive pair of stops.
 
-    The tour is a list of node names in visit order, e.g.:
-        ["Depot", "A", "C", "B", "Depot"]
+    A tour is an ordered list of node names like:
+        ["Depot", "F", "C", "G", "I", "K", "Depot"]
 
-    For each consecutive pair (from_node, to_node), the cheapest path cost
-    found by A* is used.
+    The total cost is the sum of the shortest-path travel times for each
+    "leg" of the journey:
+        cost(Depot -> F) + cost(F -> C) + cost(C -> G) + ...
+
+    We use A* to find the cheapest path for each leg rather than assuming a
+    direct edge exists. This is important because the routing functions only
+    decide the ORDER of stops — they do not guarantee that consecutive stops
+    are directly connected by a single road. In a real city, you might need to
+    pass through intermediate junctions to travel between two delivery points.
+
+    Parameters
+    ----------
+    graph : Graph
+        The road network.
+    tour : list of str
+        Ordered node names representing the route, including the depot at
+        the start and end.
+    edge_cost_fn : callable
+        Function that returns the cost of traversing a given Edge object.
+
+    Returns
+    -------
+    float
+        Total travel time in minutes for the complete tour.
     """
     total = 0.0
 
-    # Lambda shorthand: heuristic_fn(a, b) returns the straight-line distance.
+    # The heuristic function for A* — straight-line distance between two nodes.
+    # Defined here as a lambda for conciseness; this is the same function used
+    # throughout the project as the admissible A* heuristic.
     heuristic_fn = lambda a, b: graph.heuristic_km(a, b)
 
-    # Loop through each consecutive pair of stops in the tour.
-    # range(len(tour) - 1) gives indices 0, 1, 2, ... up to the second-to-last.
+    # Iterate over consecutive pairs in the tour.
+    # range(len(tour) - 1) produces indices 0, 1, 2, ..., len(tour)-2, so
+    # tour[i] and tour[i+1] give us each adjacent pair of stops.
     for i in range(len(tour) - 1):
         start = tour[i]
-        goal = tour[i + 1]
+        goal  = tour[i + 1]
 
-        # Use A* to find the cheapest actual path between these two stops.
-        # We only care about the cost (second return value), not the path itself.
+        # Run A* to find the cheapest path from this stop to the next.
+        # We only need the cost (second return value), not the path itself.
         _, cost = a_star(
             graph=graph,
             start=start,
@@ -63,24 +115,46 @@ def compute_tour_cost(
             edge_cost_fn=edge_cost_fn,
             heuristic_fn=heuristic_fn,
         )
-        total += cost  # add this leg's cost to the running total
+
+        # Add this leg's cost to the running total for the whole tour.
+        total += cost
 
     return total
 
 
 # ---------------------------------------------------------------------------
-# Build evaluation city (expanded compared to the demo)
+# Build the evaluation city graph
 # ---------------------------------------------------------------------------
 
 def build_evaluation_city() -> Graph:
     """
-    Builds a more detailed city graph for evaluation purposes.
-    This uses a grid-like layout representative of an urban delivery area.
+    Builds a 12-node grid road network used for the evaluation trials.
+
+    The network is arranged in a 4-column by 3-row grid, giving 12 locations
+    (Depot, A through K). Horizontal roads connect adjacent locations in the
+    same row; vertical roads connect adjacent locations in the same column.
+    All roads are bidirectional.
+
+    Using a grid layout makes the network more interesting for multi-stop
+    routing: there are many possible paths between any two nodes, and A*
+    can genuinely pick faster routes over slower residential ones. The
+    variety of speed limits (30–50 km/h) across road classes means that
+    under heavy traffic the choice of route matters more, giving the AI
+    strategy more opportunity to outperform the simple baseline.
+
+    Returns
+    -------
+    Graph
+        A fully constructed 12-node evaluation graph.
     """
     g = Graph()
 
-    # Nodes arranged roughly in a 4x3 grid.
-    # Each tuple is (name, x_position, y_position).
+    # -----------------------------------------------------------------------
+    # Nodes arranged in a 4x3 grid.
+    # Row 0 (y=0): Depot, A, B, C  (bottom row)
+    # Row 1 (y=2): D, E, F, G      (middle row)
+    # Row 2 (y=4): H, I, J, K      (top row)
+    # -----------------------------------------------------------------------
     locations = [
         ("Depot", 0, 0),
         ("A",     2, 0),
@@ -98,7 +172,11 @@ def build_evaluation_city() -> Graph:
     for name, x, y in locations:
         g.add_node(name, x, y)
 
-    # Horizontal roads (left-right connections along the same row).
+    # -----------------------------------------------------------------------
+    # Horizontal roads — connect locations left-to-right within each row.
+    # Road speeds vary by class: A-roads (50 km/h) are faster than B-roads
+    # (35–45 km/h), which are faster than residential streets (30–40 km/h).
+    # -----------------------------------------------------------------------
     roads_h = [
         ("Depot", "A", 2, 40, "residential"),
         ("A",     "B", 2, 50, "A-road"),
@@ -111,7 +189,11 @@ def build_evaluation_city() -> Graph:
         ("J",     "K", 2, 40, "residential"),
     ]
 
-    # Vertical roads (up-down connections along the same column).
+    # -----------------------------------------------------------------------
+    # Vertical roads — connect locations top-to-bottom within each column.
+    # A-roads in the eastern columns are faster than residential roads in
+    # the western columns, reflecting a typical urban road hierarchy.
+    # -----------------------------------------------------------------------
     roads_v = [
         ("Depot", "D", 2, 35, "residential"),
         ("D",     "H", 2, 30, "residential"),
@@ -123,8 +205,8 @@ def build_evaluation_city() -> Graph:
         ("G",     "K", 2, 45, "A-road"),
     ]
 
-    # Add both horizontal and vertical roads to the graph.
-    # roads_h + roads_v combines the two lists into one before looping.
+    # Add every road as a two-way connection. Concatenating roads_h and roads_v
+    # into one list before looping keeps the code concise.
     for a, b, dist, speed, rtype in roads_h + roads_v:
         g.add_undirected_edge(a, b, dist, speed, rtype)
 
@@ -132,54 +214,98 @@ def build_evaluation_city() -> Graph:
 
 
 # ---------------------------------------------------------------------------
-# Run a single trial
+# Single trial
 # ---------------------------------------------------------------------------
 
 def run_trial(graph: Graph, depot: str, deliveries: list, traffic: float):
     """
-    Runs one trial with a given traffic multiplier.
-    Returns (baseline_cost, ai_cost).
+    Runs one evaluation trial with a fixed traffic level and returns the
+    total travel time for both the baseline and AI routing methods.
+
+    A "trial" is one complete delivery simulation:
+        - Both methods plan a route for the same set of deliveries.
+        - The actual total travel time for each tour is computed using A*.
+        - The two costs are returned for comparison.
+
+    Parameters
+    ----------
+    graph : Graph
+        The road network.
+    depot : str
+        The starting and ending location.
+    deliveries : list of str
+        The delivery stops to visit.
+    traffic : float
+        The traffic multiplier for this trial (1.0 = free flow, 2.5 = heavy).
+
+    Returns
+    -------
+    (baseline_cost, ai_cost) : (float, float)
+        Total travel time in minutes for the baseline and AI tours respectively.
     """
-    # Create an edge cost function for this trial's traffic level.
-    # Lambda makes a quick inline function: given an edge, return travel time.
+    # Build the edge cost function for this trial's specific traffic level.
+    # travel_time_minutes() divides the road's base speed by the multiplier,
+    # so a multiplier of 2.0 effectively halves all speeds and doubles all times.
     edge_cost_fn = lambda edge: graph.travel_time_minutes(edge, traffic)
 
-    # Compute the delivery order for each method.
+    # Compute the visit order for each routing strategy.
+    # Neither function actually drives the robot — they just decide the ORDER
+    # in which stops will be visited.
     baseline_tour = route_multistop_baseline(graph, depot, deliveries)
-    ai_tour = route_multistop_ai(graph, depot, deliveries, edge_cost_fn)
+    ai_tour       = route_multistop_ai(graph, depot, deliveries, edge_cost_fn)
 
-    # Calculate the total travel time (in minutes) for each tour.
+    # Compute the real total travel time for each planned tour using A*
+    # to find the actual road-network cost for every leg.
     baseline_cost = compute_tour_cost(graph, baseline_tour, edge_cost_fn)
-    ai_cost = compute_tour_cost(graph, ai_tour, edge_cost_fn)
+    ai_cost       = compute_tour_cost(graph, ai_tour, edge_cost_fn)
 
     return baseline_cost, ai_cost
 
 
 # ---------------------------------------------------------------------------
-# Main evaluation
+# Full evaluation
 # ---------------------------------------------------------------------------
 
 def run_evaluation(num_trials: int = 100, seed: int = 42) -> None:
     """
-    Runs the full evaluation comparing baseline vs AI routing.
+    Runs the complete comparative evaluation and prints a formatted report.
 
-    Parameters:
-        num_trials: number of independent simulation runs
-        seed: random seed for reproducibility
+    The function runs `num_trials` independent simulations, each with a
+    randomly chosen traffic level. It then computes summary statistics
+    (mean, min, max, standard deviation) for both routing methods and prints
+    a formatted comparison table along with a concrete example run.
+
+    Parameters
+    ----------
+    num_trials : int
+        How many independent trials to run. More trials give more reliable
+        statistics at the cost of longer runtime. Default is 100.
+    seed : int
+        The random seed for reproducibility. Setting a fixed seed ensures that
+        every time this function is run with the same arguments, it produces
+        exactly the same sequence of random traffic levels and therefore the
+        same results. This is essential for scientific reproducibility.
+        Default is 42 (a common convention in software testing).
     """
-    # Setting the random seed means every run of this function produces the
-    # exact same sequence of random numbers — useful for reproducible results.
+    # Fix the random seed so results are reproducible. Anyone running this
+    # script with the same seed will get the same 100 traffic values and
+    # therefore the same statistical results.
     random.seed(seed)
 
-    graph = build_evaluation_city()
-    depot = "Depot"
-    deliveries = ["C", "G", "I", "K", "F"]  # the stops to visit in each trial
+    graph     = build_evaluation_city()
+    depot     = "Depot"
 
-    # Lists to collect the total cost of each trial for both methods.
+    # The delivery stops chosen for all trials. These are spread across the
+    # grid to create a non-trivial routing problem where the order matters.
+    deliveries = ["C", "G", "I", "K", "F"]
+
+    # Accumulators for results. We collect the cost of every trial for both
+    # methods so we can compute descriptive statistics at the end.
     baseline_costs = []
-    ai_costs = []
-    ai_wins = 0  # count how many trials the AI method was faster
+    ai_costs       = []
+    ai_wins        = 0    # number of trials where AI was strictly faster
 
+    # Print the evaluation header.
     print("=" * 60)
     print("  Smart Delivery Robot - Evaluation Report")
     print("=" * 60)
@@ -188,25 +314,37 @@ def run_evaluation(num_trials: int = 100, seed: int = 42) -> None:
     print(f"  Traffic range: 1.0 (free flow) to 2.5 (heavy)")
     print("=" * 60)
 
-    # Run the simulation num_trials times, each with a different random traffic level.
+    # Run the simulation num_trials times, each with a fresh random traffic level.
     for trial in range(num_trials):
-        traffic = random.uniform(1.0, 2.5)  # random traffic between light and heavy
+        # random.uniform(1.0, 2.5) returns a float uniformly distributed
+        # between 1.0 and 2.5, representing the congestion multiplier for
+        # this trial. Light traffic (1.0) means roads run at their posted
+        # speed; heavy traffic (2.5) means effective speeds are 40% of normal.
+        traffic = random.uniform(1.0, 2.5)
+
         b_cost, a_cost = run_trial(graph, depot, deliveries, traffic)
 
         baseline_costs.append(b_cost)
         ai_costs.append(a_cost)
 
-        # Record a win for AI if it completed the deliveries faster.
+        # Record a win for AI whenever it finishes the tour faster.
         if a_cost < b_cost:
             ai_wins += 1
 
-    # Compute summary statistics across all trials.
-    avg_baseline = statistics.mean(baseline_costs)   # average baseline time
-    avg_ai = statistics.mean(ai_costs)               # average AI time
-    avg_saving = avg_baseline - avg_ai               # how much time AI saved on average
-    pct_improvement = (avg_saving / avg_baseline) * 100  # express saving as a percentage
+    # -----------------------------------------------------------------------
+    # Compute summary statistics using Python's statistics module.
+    # statistics.mean()  = arithmetic average
+    # statistics.stdev() = sample standard deviation (spread around the mean)
+    # min() / max()      = best and worst single trial
+    # -----------------------------------------------------------------------
+    avg_baseline    = statistics.mean(baseline_costs)
+    avg_ai          = statistics.mean(ai_costs)
+    avg_saving      = avg_baseline - avg_ai                     # absolute time saved
+    pct_improvement = (avg_saving / avg_baseline) * 100         # relative improvement
 
-    # Print the results table.
+    # Print the results table using f-string formatting.
+    # The :<35 and :>12 format specifiers left-align and right-align the columns
+    # to make the table easy to read.
     print(f"\n  Results over {num_trials} trials:")
     print(f"  {'Metric':<35} {'Baseline':>12} {'AI (A*)':>12}")
     print("  " + "-" * 60)
@@ -219,13 +357,18 @@ def run_evaluation(num_trials: int = 100, seed: int = 42) -> None:
     print(f"  Trials where AI was faster: {ai_wins} / {num_trials} ({ai_wins / num_trials * 100:.1f}%)")
     print("=" * 60)
 
-    # Show a concrete example with a fixed traffic level so the reader can
-    # see exactly what difference the two methods make in practice.
+    # -----------------------------------------------------------------------
+    # Concrete example run
+    # Print a single example so the reader can see what tours each method
+    # produces and exactly how much time the AI strategy saves at traffic = 1.8.
+    # -----------------------------------------------------------------------
     print("\n  Sample run (traffic = 1.8):")
-    traffic = 1.8
+    traffic      = 1.8
     edge_cost_fn = lambda edge: graph.travel_time_minutes(edge, traffic)
+
     b_tour = route_multistop_baseline(graph, depot, deliveries)
     a_tour = route_multistop_ai(graph, depot, deliveries, edge_cost_fn)
+
     b_cost = compute_tour_cost(graph, b_tour, edge_cost_fn)
     a_cost = compute_tour_cost(graph, a_tour, edge_cost_fn)
 
@@ -233,10 +376,18 @@ def run_evaluation(num_trials: int = 100, seed: int = 42) -> None:
     print(f"  Baseline time: {b_cost:.2f} min")
     print(f"  AI tour:       {' -> '.join(a_tour)}")
     print(f"  AI time:       {a_cost:.2f} min")
+
+    # Positive saving = AI was faster; negative saving = baseline happened to be faster.
     saving = b_cost - a_cost
     print(f"  Time saved:    {saving:.2f} min")
     print("=" * 60)
 
 
+# ---------------------------------------------------------------------------
+# Script guard
+# ---------------------------------------------------------------------------
+
+# Run the evaluation only when this file is executed directly, not when it
+# is imported by another module (e.g. by the test suite).
 if __name__ == "__main__":
     run_evaluation(num_trials=100)
